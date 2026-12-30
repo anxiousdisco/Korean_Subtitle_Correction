@@ -8,14 +8,10 @@ import time
 import types
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from fractions import Fraction
 from pathlib import Path
 
-import av
-import cv2
 import httpx
 import nbformat
-import numpy as np
 import srt
 from jsonschema import validate as validate_json
 from google import genai
@@ -33,46 +29,20 @@ def load_notebook():
     sys.modules[module.__name__] = module
     for cell in notebook.cells:
         tags = cell.metadata.get("tags", [])
-        if tags and tags[0] in {"config", "runtime", "detector", "recognition", "correction", "outputs"}:
+        if tags and tags[0] in {"config", "runtime", "prepared", "recognition", "correction", "outputs"}:
             exec(compile(cell.source, f"{NOTEBOOK.name}:{tags[0]}", "exec"), module.__dict__)
     return module, notebook
 
 
-def make_video(path, vfr=False):
-    milliseconds = [40 * i for i in range(24)]
-    if vfr:
-        milliseconds = [0]
-        for i in range(1, 24):
-            milliseconds.append(milliseconds[-1] + (20, 50, 80)[i % 3])
-    with av.open(str(path), "w") as file:
-        stream = file.add_stream("ffv1", rate=25)
-        codec = stream.codec_context
-        codec.width, codec.height, codec.pix_fmt = 640, 360, "yuv420p"
-        stream.codec_context.time_base = Fraction(1, 1000)
-        for i, pts in enumerate(milliseconds):
-            pixels = np.empty((360, 640, 3), dtype=np.uint8)
-            pixels[:] = (32 + i % 8 * 7, 55, 63)
-            cv2.circle(pixels, (65 + i*19, 178), 42, (111, 130, 105), -1)
-            labels = []
-            if 3 <= i < 8 or 13 <= i < 18:
-                labels.append(("FIRST SHOW", (153, 304)))
-            if 8 <= i < 11:
-                labels.append(("NEW WORDS", (153, 304)))
-            if 5 <= i < 16:
-                labels.append(("SIDE NOTE", (343, 102)))
-            for label, point in labels:
-                cv2.putText(pixels, label, point, cv2.FONT_HERSHEY_SIMPLEX, .93, (5, 5, 5), 6, cv2.LINE_AA)
-                cv2.putText(pixels, label, point, cv2.FONT_HERSHEY_SIMPLEX, .93, (235, 235, 235), 2, cv2.LINE_AA)
-            frame = av.VideoFrame.from_ndarray(pixels, format="bgr24")
-            frame.pts, frame.time_base = pts, Fraction(1, 1000)
-            file.mux(stream.encode(frame))
-        file.mux(stream.encode())
-    return [value/1000 for value in milliseconds]
+def ocr_row(first, last, text="자막", partial=False, confidence=.95):
+    return {"first_seen": first, "last_seen": last, "text": text,
+            "partial": partial, "confidence": confidence}
 
 
-def ocr_row(item, text="자막", confidence=.95):
-    return {"id": item, "text": text, "classification": "caption",
-            "confidence": confidence, "reason": "Readable caption"}
+def clip_fixture(number, first, last):
+    return {"id": number, "start": first, "end": last, "path": Path("clip.mp4"),
+            "file": f"clip_{number}.mp4", "fingerprint": ["full", 1, str(number)]}
+
 
 
 def correction_row(item, text, kind="number", action="replace"):
@@ -104,107 +74,83 @@ class NotebookTests(unittest.TestCase):
         self.n.STT_VERIFICATION_PASSES = 1
         self.stats = self.n.Diagnostics()
         self.cache = self.n.ResultCache(self.root / "cache", ["video", "subtitle"], self.stats)
-        cv2.setNumThreads(1)
 
-    def test_cfr_and_vfr_appearance_disappearance_replacement_and_repeat(self):
-        settings = self.n.CaptionDetection({"screen": (.01, .02, .99, .98)}, max_height=360)
-        for vfr in (False, True):
-            with self.subTest(vfr=vfr):
-                path = self.root / f"{vfr}.mkv"
-                pts = make_video(path, vfr)
-                started = time.perf_counter()
-                found = self.n.scan_caption_events(path, 0, pts[-1]+.04, self.root / "crop", settings)
-                elapsed = time.perf_counter() - started
-                expected = {(3, 7), (8, 10), (5, 15), (13, 17)}
-                events = {(row["start_frame"], row["end_frame"]): row for row in found["events"]}
-                self.assertEqual(set(events), expected, list(events))
-                self.assertEqual(len({row["id"] for row in events.values()}), 4)
-                error = []
-                for first, last in expected:
-                    event = events[first, last]
-                    error += [abs(event["start"] - pts[first]), abs(event["end"] - pts[last+1])]
-                    self.assertTrue(event["samples"])
-                self.assertLess(max(error), .000001)
-                rate = "VFR" if vfr else "CFR"
-                print(f"{rate}: 4/4 caption events, {max(error)*1000:.3f} ms max boundary error, {elapsed:.3f}s")
-                pilot = self.n.scan_caption_events(path, pts[6]+.001, pts[9]+.001, self.root / "crop", settings)
-                self.assertTrue(any(abs(row["start"] - (pts[6]+.001)) < 1e-6 for row in pilot["events"]))
-                self.assertTrue(any(abs(row["end"] - (pts[9]+.001)) < 1e-6 for row in pilot["events"]))
-
-    @unittest.skipUnless(shutil.which("ffmpeg"), "Requires FFmpeg")
-    def test_lossy_video_with_moving_background(self):
-        source, lossy = self.root / "source.mkv", self.root / "lossy.mp4"
-        pts = make_video(source, vfr=True)
-        subprocess.run(["ffmpeg", "-v", "error", "-i", str(source), "-fps_mode", "vfr",
-                        "-c:v", "libx264", "-crf", "31", str(lossy)], check=True)
+    def test_clip_windows_and_observation_validation(self):
         n = self.n
-        settings = n.CaptionDetection(n.OCR_REGIONS)
-        results = n.scan_caption_events(lossy, 0, pts[-1]+.04, self.root / "lossy", settings)
-        boundaries = [(row["start_frame"], row["end_frame"]) for row in results["events"]]
-        self.assertCountEqual(boundaries, [(3, 7), (8, 10), (5, 15), (13, 17)])
+        self.assertEqual(list(n.caption_windows(10, 125)), [(10, 70), (62, 122), (114, 125)])
+        clip = clip_fixture(2, 62, 122)
+        first = ocr_row("00:01:02.000", "00:01:02.250", "안녕!\n반가워요.")
+        rows, issues, complete = n.check_clip_response({"coverage": "complete", "captions": [
+            first, first, ocr_row("1:02.00", "00:01:02.500"),
+            ocr_row("00:01:04.000", "00:01:03.000"),
+            ocr_row("00:01:01.000", "00:01:03.000"),
+            ocr_row("00:01:05.000", "00:01:05.000", ""),
+            ocr_row("00:01:06.000", "00:01:06.000", "[?]", partial=True),
+        ]}, clip)
+        self.assertFalse(complete)
+        self.assertEqual({*issues}, {"duplicate_observation", "invalid_fields_or_clock",
+                                     "invalid_clip_timing", "invalid_caption_text", "uncertain_caption"})
+        self.assertEqual([row["text"] for row in rows], ["안녕!\n반가워요.", "[?]"])
+        self.assertEqual(rows[1]["end"], 66.25)
+        self.assertEqual(n.check_clip_response({"coverage": "complete", "captions": []}, clip)[1],
+                         ["inconsistent_coverage"])
 
-    def test_uncertain_ocr_uses_another_crop_and_model(self):
+    def test_overlap_merges_duplicates_and_preserves_simultaneous_and_repeated_captions(self):
         n = self.n
-        source = self.root / "source.mkv"
-        make_video(source)
-        settings = n.CaptionDetection(n.OCR_REGIONS)
-        detected = n.scan_caption_events(source, 0, .96, self.root / "crop", settings)
-        event = next(row for row in detected["events"] if row["start_frame"] == 5)
-        self.assertGreaterEqual(len(event["samples"]), 2)
+        first, _, _ = n.check_clip_response({"coverage": "complete", "captions": [
+            ocr_row("00:00:53.000", "00:00:59.750", "안녕!"),
+            ocr_row("00:00:55.000", "00:00:56.000", "수고했어."),
+        ]}, clip_fixture(1, 0, 60))
+        second, _, _ = n.check_clip_response({"coverage": "complete", "captions": [
+            ocr_row("00:00:53.000", "00:01:01.000", "안녕!"),
+            ocr_row("00:01:08.000", "00:01:09.000", "안녕!"),
+        ]}, clip_fixture(2, 52, 112))
+        merged = n.merge_caption_sightings(first + second)
+        self.assertEqual([(row["text"], row["clips"]) for row in merged],
+                         [("안녕!", [1, 2]), ("수고했어.", [1]), ("안녕!", [2])])
+        self.assertEqual(merged[0]["end"], 61.25)
+        self.assertEqual(len({row["id"] for row in merged}), 3)
 
-        def respond(stage, prompt, media):
-            if len(scheduler.calls) == 1:
-                rows = [ocr_row(event["id"], "편집", confidence=.55)]
-                return json.dumps({"captions": rows}), "first", None
-            rows = [ocr_row(event["id"], "편집")]
-            return json.dumps({"captions": rows}), "second", None
+    def test_retry_suspicious_clips_and_resume_validated_clips(self):
+        good = {"coverage": "complete", "captions": [ocr_row("00:00:01.000", "00:00:02.000")]}
+        blank = {"coverage": "no_captions", "captions": []}
+        answers = {1: [good], 2: [blank, blank], 3: [None, None, None]}
+        scheduler = MockScheduler({"ocr": ["first", "second"]}, lambda *_: None)
 
-        scheduler = MockScheduler({"ocr": ["first", "second"]}, respond)
-        captions, issues, _ = n.recognize_captions([event], self.root / "crop", scheduler, self.cache)
-        self.assertEqual([row["text"] for row in captions], ["편집"])
-        self.assertFalse(issues)
-        self.assertNotEqual(scheduler.calls[0][2][1]["data"], scheduler.calls[1][2][1]["data"])
+        def respond(stage, number, media, prompt, schema, estimate, used, deadline, avoid):
+            self.assertTrue(callable(media))
+            value = answers[number].pop(0)
+            scheduler.calls.append((number, avoid))
+            return (json.dumps(value), "second" if avoid else "first", None) if value else (None, "first", "timeout")
 
-    def test_ocr_merging_keeps_simultaneous_and_repeated_text(self):
-        def caption(item, start, end, box):
-            return {"id": item, "event_ids": [item], "start": start, "end": end, "last": end-.04,
-                    "start_frame": round(start*25), "end_frame": round(end*25)-1, "box": box,
-                    "text": "같은 자막", "confidence": .9}
-        lower, upper = [0, .7, .5, .9], [.5, .1, .9, .3]
-        rows = [caption("a", 0, 1, lower), caption("b", .04, 1, lower),
-                caption("c", 0, 1, upper), caption("d", 1.04, 2, lower)]
-        merged = self.n.merge_caption_events(rows)
-        self.assertEqual(len(merged), 3)
-        self.assertIn(["a", "b"], [row["event_ids"] for row in merged])
+        scheduler.request = respond
+        clips = [clip_fixture(i, (i-1)*52, (i-1)*52+60) for i in range(1, 4)]
+        rows, issues, _ = self.n.recognize_captions(clips, scheduler, self.cache)
+        self.assertEqual([row["text"] for row in rows], ["자막"])
+        self.assertEqual([row["id"] for row in issues], [3])
+        self.assertIn((2, "first"), scheduler.calls)
+        scheduler.calls.clear()
+        answers[3] = [{"coverage": "complete", "captions": [ocr_row("00:01:46.000", "00:01:47.000")]}]
+        rows, issues, _ = self.n.recognize_captions(clips, scheduler, self.cache)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(issues, [])
+        self.assertEqual(scheduler.calls, [(3, None)])
 
-    def test_detection_checkpoints_and_crop_corruption(self):
-        self.n.video_path = self.root / "test.mkv"
-        make_video(self.n.video_path)
-        settings = self.n.CaptionDetection({"all": (.01, .02, .99, .98)}, max_height=360)
-        first, crop_dir = self.n.detect_captions(0, .96, self.cache, settings)
-        again, _ = self.n.detect_captions(0, .96, self.cache, settings)
-        self.assertEqual(first, again)
-        self.assertEqual(self.stats.counts["cache.detection.hit"], 1)
-        (crop_dir / first["events"][0]["samples"][0]["file"]).write_bytes(b"incomplete")
-        recovered, _ = self.n.detect_captions(0, .96, self.cache, settings)
-        self.assertEqual(first, recovered)
-        self.assertEqual(self.stats.counts["cache.detection.corrupt"], 1)
-        self.n.detect_captions(0, .96, self.cache, settings)
-        self.assertEqual(self.stats.counts["cache.detection.hit"], 2)
 
     def test_validation_schema_and_invalid_ids(self):
         n = self.n
-        schema = n.structured_schema("captions", n.OCRRow)
-        validate_json({"captions": [ocr_row("x")]}, schema)
-        n.check_rows("{", "captions", n.OCRRow, {"a": {}}, self.stats, "ocr")
-        n.check_rows('{"captions":[]}', "captions", n.OCRRow, {"a": {}}, self.stats, "ocr")
-        rows = [ocr_row("a"), ocr_row("a"), ocr_row("b") | {"confidence": "95"}, ocr_row("unknown"), ocr_row("ok")]
-        accepted = n.check_rows(json.dumps({"captions": rows}), "captions", n.OCRRow,
-                                {"a": {}, "b": {}, "missing": {}, "ok": {}}, self.stats, "ocr")
-        self.assertEqual(list(accepted), ["ok"])
+        schema = n.structured_schema("decisions", n.CorrectionRow)
+        validate_json({"decisions": [correction_row(1, "세 명")]}, schema)
+        n.check_rows("{", "decisions", n.CorrectionRow, {1: {}}, self.stats, "correction")
+        n.check_rows('{"decisions":[]}', "decisions", n.CorrectionRow, {1: {}}, self.stats, "correction")
+        rows = [correction_row(1, "세 명")] * 2 + [
+            correction_row(2, "두 명") | {"confidence": "95"}, correction_row(3, "모름"),
+            correction_row(4, "네 명")]
+        accepted = n.check_rows(json.dumps({"decisions": rows}), "decisions", n.CorrectionRow,
+                                {1: {}, 2: {}, 4: {}, 5: {}}, self.stats, "correction")
+        self.assertEqual(list(accepted), [4])
         for issue in ("malformed_json", "empty_response", "missing_id", "unknown_id", "duplicate_id", "invalid_fields"):
-            self.assertGreater(self.stats.counts[f"ocr.{issue}"], 0)
-        self.assertFalse(n.valid_ocr(n.OCRRow.model_validate(ocr_row("x", "")), {}))
+            self.assertGreater(self.stats.counts[f"correction.{issue}"], 0)
         invalid = correction_row(1, "세 명") | {"ocr_ids": ["editorial"]}
         self.assertFalse(n.valid_correction(n.CorrectionRow.model_validate(invalid), {"references": {}}))
         invalid["action"] = "add"
@@ -216,20 +162,20 @@ class NotebookTests(unittest.TestCase):
         n.GEMINI_RETRIES = 0
 
         def run(scheduler):
-            return n.run_batches("ocr", "captions", n.OCRRow, {"A": {}, "B": {}}, scheduler, self.cache,
-                                 lambda subset: ([], ",".join(subset), 10), n.valid_ocr,
+            return n.run_batches("correction", "decisions", n.CorrectionRow, {1: {}, 2: {}}, scheduler, self.cache,
+                                 lambda subset: ([], ",".join(map(str, subset)), 10), lambda row, job: True,
                                  lambda row, job: True, 5)
 
-        first = MockScheduler({"ocr": ["mock"]}, lambda *_:
-                              (json.dumps({"captions": [ocr_row("A")]}), "mock", None))
-        self.assertEqual(list(run(first)), ["A"])
-        self.assertEqual(self.stats.counts["ocr.missing_id"], 1)
-        after_restart = MockScheduler({"ocr": ["mock"]}, lambda stage, prompt, media:
-                                      (json.dumps({"captions": [ocr_row(prompt)]}), "mock", None))
+        first = MockScheduler({"correction": ["mock"]}, lambda *_:
+                              (json.dumps({"decisions": [correction_row(1, "세 명")]}), "mock", None))
+        self.assertEqual(list(run(first)), [1])
+        self.assertEqual(self.stats.counts["correction.missing_id"], 1)
+        after_restart = MockScheduler({"correction": ["mock"]}, lambda stage, prompt, media:
+                                      (json.dumps({"decisions": [correction_row(int(prompt), "세 명")]}), "mock", None))
         self.cache = n.ResultCache(self.cache.directory, self.cache.context, self.stats)
-        self.assertEqual(list(run(after_restart)), ["A", "B"])
-        self.assertEqual([call[1] for call in after_restart.calls], ["B"])
-        self.assertEqual(self.stats.counts["cache.ocr.hit"], 1)
+        self.assertEqual(list(run(after_restart)), [1, 2])
+        self.assertEqual([call[1] for call in after_restart.calls], ["2"])
+        self.assertEqual(self.stats.counts["cache.correction.hit"], 1)
 
     def test_concurrent_atomic_cache_and_integrity(self):
         key = self.cache.key("ocr", ["same"])
@@ -266,35 +212,47 @@ class NotebookTests(unittest.TestCase):
         self.assertEqual(requests, ["first", "second"])
         self.assertEqual(self.stats.calls["test"]["first"]["http_429"], 1)
 
-    def test_installed_sdk_serializes_structured_inline_media(self):
+    def test_installed_sdk_serializes_clocked_video_and_cleans_up(self):
         n = self.n
+        file_uri = "https://generativelanguage.googleapis.com/v1beta/files/mock"
+        payload = json.dumps({"coverage": "complete", "captions": [
+            ocr_row("00:00:00.000", "00:00:00.250")]})
+        events = []
 
         def handle(request):
             self.assertEqual(request.url.path, "/v1/interactions")
             body = json.loads(request.content)
             self.assertFalse(body["store"])
             self.assertEqual(body["response_format"]["mime_type"], "application/json")
-            self.assertEqual(body["input"][0]["type"], "user_input")
             parts = body["input"][0]["content"]
-            self.assertEqual([part["type"] for part in parts], ["image", "audio", "text"])
-            self.assertEqual([part["data"] for part in parts[:2]], ["YQ==", "YQ=="])
-            payload = json.dumps({"captions": [ocr_row("a")]})
+            self.assertEqual([part["type"] for part in parts], ["video", "text"])
+            self.assertEqual(parts[0]["uri"], file_uri)
+            self.assertEqual(parts[0]["processing"], {"type": "static", "fps": 4})
             return httpx.Response(200, json={"id": "mock", "status": "completed", "model": "mock",
                                             "steps": [{"type": "model_output", "content": [
                                                 {"type": "text", "text": payload}]}]})
 
+        def upload(*, file, config):
+            self.assertEqual(config.mime_type, "video/mp4")
+            events.append("upload")
+            return types.SimpleNamespace(state=genai_types.FileState.ACTIVE, uri=file_uri, name="files/mock")
+
+        def delete(*, name, config):
+            self.assertEqual(name, "files/mock")
+            events.append("delete")
+
         with httpx.Client(transport=httpx.MockTransport(handle)) as http:
             client = genai.Client(api_key="test-only", http_options=genai_types.HttpOptions(httpx_client=http))
+            api = types.SimpleNamespace(interactions=client.interactions,
+                                        files=types.SimpleNamespace(upload=upload, delete=delete))
             n.available_project_models = lambda project: {"mock"}
-            scheduler = n.GeminiScheduler(lambda: [n.GeminiProject("test", client)], {"ocr": ["mock"]}, self.stats)
-            media = [{"type": "image", "mime_type": "image/jpeg", "data": "YQ=="},
-                     {"type": "audio", "mime_type": "audio/flac", "data": "YQ=="}]
-            schema = n.structured_schema("captions", n.OCRRow)
-            raw, model, error = scheduler.request("ocr", 1, media, "test", schema, 10, set(),
-                                                  time.monotonic()+2, None)
-        self.assertIsNone(error)
-        self.assertEqual(model, "mock")
-        self.assertEqual(set(n.check_rows(raw, "captions", n.OCRRow, {"a": {}}, self.stats, "ocr")), {"a"})
+            scheduler = n.GeminiScheduler(lambda: [n.GeminiProject("test", api)], {"ocr": ["mock"]}, self.stats)
+            rows, issues, _ = n.recognize_captions([clip_fixture(1, 0, 1)], scheduler, self.cache)
+        self.assertEqual(issues, [])
+        self.assertEqual([row["text"] for row in rows], ["자막"])
+        self.assertEqual(events, ["upload", "delete"])
+        self.assertEqual(self.stats.calls["test"]["mock"]["requests"], 1)
+
 
     def test_stt_independent_verification_and_timestamp_preservation(self):
         n = self.n
@@ -302,7 +260,9 @@ class NotebookTests(unittest.TestCase):
         n.stt_path = self.root / "source.srt"
         n.stt_cues = list(srt.parse("11\n00:00:00,121 --> 00:00:01,555\n두 명 왔어요\n\n"
                                    "4\n00:00:02,145 --> 00:00:03,742\n안 가요\n\n"))
-        n.render_audio = lambda start, end, path: path.write_bytes(b"mock audio")
+        path = self.root / "test.flac"
+        path.write_bytes(b"mock audio")
+        audio = {0: {"path": path, "start": 0, "end": 6, "fingerprint": n.asset_fingerprint(path)}}
 
         def respond(stage, prompt, media):
             if stage == "correction":
@@ -315,7 +275,7 @@ class NotebookTests(unittest.TestCase):
             return json.dumps({"transcripts": rows}), "mock2", None
 
         scheduler = MockScheduler({"correction": ["mock"], "verification": ["mock2"]}, respond)
-        decisions = n.correct_cues(0, 8, [], scheduler, self.cache)
+        decisions = n.correct_cues(0, 8, [], scheduler, self.cache, audio)
         self.assertEqual([row["action"] for row in decisions.values()], ["replace", "review"])
         self.assertEqual(decisions[0]["verification"], "confirmed")
         self.assertEqual(decisions[1]["verification"], "inconclusive")
@@ -327,33 +287,54 @@ class NotebookTests(unittest.TestCase):
         self.assertEqual(n.assess_risk("안녕하세요", "안녕 하세요!", "formatting")[0], "low")
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "Requires FFmpeg and ffprobe")
-    def test_mocked_end_to_end_from_notebook_setup(self):
+    def test_60_second_pilot_uses_prepared_video_audio_and_cache(self):
         n = self.n
-        source = self.root / "video.mkv"
-        make_video(source)
         output = self.root / "episode.mkv"
-        subprocess.run(["ffmpeg", "-v", "error", "-i", str(source), "-f", "lavfi",
-                        "-i", "sine=frequency=440:sample_rate=16000", "-shortest", "-map", "0:v:0",
-                        "-map", "1:a:0", "-c:v", "copy", "-c:a", "flac", str(output)], check=True)
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=navy:s=320x180:r=12",
+                        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000", "-t", "62",
+                        "-c:v", "libx264", "-threads", "2", "-c:a", "flac", str(output)], check=True)
         n.PROJECT_DIR = self.root
         n.VIDEO_FILE = output.name
         n.STT_FILE = "episode.srt"
-        (self.root / n.STT_FILE).write_text("7\n00:00:00,010 --> 00:00:00,700\n안녕하세요\n\n", encoding="utf-8")
-        n.KEEP_PILOT_CLOCKED_CLIPS = False
+        (self.root / n.STT_FILE).write_text("7\n00:00:02,010 --> 00:00:03,700\n안녕하세요\n\n", encoding="utf-8")
+        n.USE_GPU_FOR_VIDEO = False
         n.GEMINI_FREE_TIER_ONLY = False
-        cell = next(cell for cell in self.notebook.cells if "setup" in cell.metadata.get("tags", []))
-        exec(cell.source, n.__dict__)
-        n.PROCESSING_STAGE = "render"
-        out = self.root / "pilot"
-        n.process_range(0, n.video_duration, out)
-        event_ids = [row["id"] for row in json.loads((out / "caption_events.json").read_text())["events"]]
-        self.assertEqual(len(event_ids), 4)
+        setup = next(cell for cell in self.notebook.cells if "setup" in cell.metadata.get("tags", []))
+        pilot = self.notebook.cells[15]
+        def unexpected(*args, **kwargs):
+            self.fail("Unexpected API or preprocessing during this stage")
 
+        n.GeminiScheduler = unexpected
+        n.load_gemini_projects = unexpected
+        n.discover_free_models = unexpected
+        n.PROCESSING_STAGE = "render"
+        n.PILOT_START_SECONDS = 1
+        exec(setup.source, n.__dict__)
+        exec(pilot.source, n.__dict__)
+        out = n.episode_dir / "pilot_1000_61000ms"
+        manifest = n.read_checked(out / "prepared_assets.json")
+        self.assertEqual(len(manifest["files"]), 2)
+        self.assertFalse(list(n.episode_dir.rglob("*.jpg")))
+        clip = next(n.cache_dir.rglob("*.mp4"))
+        probe = json.loads(n.run_command(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(clip)]))
+        self.assertEqual(len(probe["streams"]), 1)
+        self.assertEqual(probe["streams"][0]["avg_frame_rate"], "4/1")
+        self.assertEqual(probe["streams"][0]["nb_frames"], "240")
+        render_report = json.loads((out / "diagnostics.json").read_text())
+        self.assertEqual(render_report["api"], {})
+        self.assertEqual(render_report["counts"]["assets.video.bytes"], clip.stat().st_size)
+        self.assertEqual(render_report["counts"]["assets.audio.bytes"], next(n.cache_dir.rglob("*.flac")).stat().st_size)
+
+        output.rename(self.root / "offline.mkv")
+        n.run_command = n.render_video = n.render_audio = unexpected
+        n.PROCESSING_STAGE = "gemini"
+        exec(setup.source, n.__dict__)
         def respond(stage, prompt, media):
             if stage == "ocr":
-                ids = [part["text"].split(": ", 1)[1] for part in media if part["type"] == "text"]
-                self.assertTrue(all(part["data"] for part in media if part["type"] == "image"))
-                return json.dumps({"captions": [ocr_row(item) for item in ids]}), n.OCR_MODEL, None
+                self.assertIn("00:00:01.000 to 00:01:01.000", prompt)
+                self.assertTrue(callable(media))
+                return json.dumps({"coverage": "complete", "captions": [
+                    ocr_row("00:00:02.000", "00:00:03.750", "안녕하세요!")]}), n.OCR_MODEL, None
             self.assertEqual(media[0]["mime_type"], "audio/flac")
             return json.dumps({"decisions": [correction_row(1, "", "none", action="keep")]}), n.CORRECTION_MODEL, None
 
@@ -361,15 +342,31 @@ class NotebookTests(unittest.TestCase):
             {"ocr": [n.OCR_MODEL], "correction": [n.CORRECTION_MODEL], "verification": [n.CORRECTION_MODEL]}, respond)
         n.GeminiScheduler = lambda *_: scheduler
         n.PROCESSING_STAGE = "gemini"
-        n.process_range(0, n.video_duration, out)
-        self.assertEqual(len(scheduler.calls), 2)
+        exec(pilot.source, n.__dict__)
+        self.assertEqual([call[0] for call in scheduler.calls], ["ocr", "correction"])
         self.assertEqual((out / "episode.pilot.srt").read_text(encoding="utf-8").splitlines()[0], "7")
-        self.assertTrue((out / "captions.srt").stat().st_size)
-        n.process_range(0, n.video_duration, out)
+        cues = list(srt.parse((out / "captions.srt").read_text(encoding="utf-8")))
+        self.assertEqual((cues[0].start.total_seconds(), cues[0].end.total_seconds()), (2, 4))
+        exec(pilot.source, n.__dict__)
         self.assertEqual(len(scheduler.calls), 2)
         report = json.loads((out / "diagnostics.json").read_text())
         self.assertEqual(report["cache_hit_rate"], 1.0)
         self.assertEqual(report["unresolved_ocr"], [])
+
+        n.CACHE_BYPASS = ("ocr",)
+        scheduler.calls.clear()
+        scheduler.responder = lambda *_: ("{}", n.OCR_MODEL, None)
+        with self.assertRaisesRegex(RuntimeError, "OCR coverage"):
+            exec(pilot.source, n.__dict__)
+        self.assertEqual([call[0] for call in scheduler.calls], ["ocr"] * (n.GEMINI_RETRIES + 1))
+        report = json.loads((out / "diagnostics.json").read_text())
+        self.assertEqual(report["stt_status"], "blocked_pending_ocr")
+
+        clip.write_bytes(b"corrupt")
+        n.GeminiScheduler = unexpected
+        with self.assertRaisesRegex(RuntimeError, "missing or corrupt"):
+            exec(pilot.source, n.__dict__)
+
 
 
 if __name__ == "__main__":
