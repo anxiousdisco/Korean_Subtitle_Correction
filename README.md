@@ -13,6 +13,12 @@ Gemini reads Korean captions and their timestamps from overlapping muted videos 
 
 At 4 FPS, clock samples are nominally 250 ms apart. Brief overlays can fall between samples, and Gemini can misread clocks or miss text. The caption reference preserves simultaneous captions separately. `captions.srt` combines them when their intervals overlap. The estimated exclusive end is up to one sample after the last visible timestamp.
 
+## Correct STT from audio only
+
+Put the audio file and its matching SRT in **My Drive/SubProject**, then set `AUDIO_FILE` and `STT_FILE` to their filenames. Common formats include MP3, M4A, WAV, and FLAC. The audio and SRT should use the same playback timeline.
+
+Run `PROCESSING_STAGE = "all"` to prepare the audio and correct the SRT, or run `"render"` followed by `"gemini"` with the same settings. Audio-only runs skip video OCR and still independently verify risky edits. The corrected Korean SRT, `review.csv`, and diagnostics are saved under `subtitle_outputs/<SRT name>/audio_only`. Keep `AUDIO_FILE` set if you later run `PROCESSING_STAGE = "translate"` with `TRANSLATE_SRT = "corrected"` to translate that result.
+
 ## Resume and review
 
 `prepared_assets.json` records the render settings and checksums for the muted MP4 clips and FLAC audio windows. The Gemini stage verifies those assets before API work and can run while the original video is offline. If a checksum fails or render inputs change, run `"render"` again. The source uses a sampled fingerprint by default. Set `CACHE_FULL_MEDIA_HASH = True` for byte-for-byte source identification.

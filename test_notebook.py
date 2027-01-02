@@ -413,6 +413,102 @@ class NotebookTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "missing or corrupt"):
             exec(cells["cell-17"], n.__dict__)
 
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "Requires FFmpeg and ffprobe")
+    def test_audio_only_correction_verification_and_export(self):
+        n = self.n
+        n.PROJECT_DIR = self.root
+        n.AUDIO_FILE = "episode.flac"
+        n.VIDEO_FILE = "unused.mkv"
+        n.STT_FILE = "episode.srt"
+        n.OCR_CHUNK_SECONDS = 0
+        media = self.root / n.AUDIO_FILE
+        n.sf.write(media, [0.0] * (16_000 * 8), 16_000)
+        (self.root / n.STT_FILE).write_text(
+            "7\n00:00:01,000 --> 00:00:02,000\n두 명 왔어요\n\n"
+            "12\n00:00:03,000 --> 00:00:04,000\n안 가요\n", encoding="utf-8",
+        )
+        cells = {cell.id: cell.source for cell in self.notebook.cells}
+
+        def unexpected(*args, **kwargs):
+            self.fail("Unexpected OCR, video render, or live API call in the audio-only workflow")
+
+        n.render_video = n.recognize_captions = n.load_gemini_projects = unexpected
+        n.discover_free_models = unexpected
+        n.PROCESSING_STAGE = "render"
+        exec(cells["setup"], n.__dict__)
+        video_results = n.episode_dir / "full_episode"
+        video_results.mkdir()
+        prior_caption = video_results / "captions.srt"
+        prior_caption.write_text("prior video caption", encoding="utf-8")
+        (video_results / "caption_reference.json").write_text("prior OCR reference", encoding="utf-8")
+        exec(cells["cell-17"], n.__dict__)
+        results = n.episode_dir / "audio_only"
+        manifest = n.read_checked(results / "prepared_assets.json")
+        self.assertEqual([spec["kind"] for spec in manifest["context"]["specs"]], ["audio"])
+        self.assertEqual(len(manifest["files"]), 1)
+        self.assertFalse(list(n.cache_dir.rglob("*.mp4")))
+
+        original_render_audio, original_run_command = n.render_audio, n.run_command
+        offline_source = media.with_name("offline.flac")
+        media.rename(offline_source)
+        n.render_audio = n.run_command = unexpected
+        n.PROCESSING_STAGE = "gemini"
+        exec(cells["setup"], n.__dict__)
+
+        def respond(stage, prompt, media):
+            self.assertEqual(media[0]["mime_type"], "audio/flac")
+            payload = json.loads(prompt.rsplit("\n", 1)[1])
+            if stage == "correction":
+                self.assertEqual(payload["caption_references"], {})
+                self.assertTrue(all(cue["ocr_ids"] == [] for cue in payload["cues"]))
+                return json.dumps({"decisions": [correction_row(1, "세 명 왔어요"),
+                                                 correction_row(2, "가요", "negation")]}), "mock", None
+            self.assertEqual(stage, "verification")
+            self.assertEqual(set(payload), {"cues"})
+            self.assertEqual([cue["id"] for cue in payload["cues"]], [1, 2])
+            return json.dumps({"transcripts": [
+                {"id": 1, "transcript": "세 명 왔어요", "confidence": .95, "audible": True, "reason": "Clear"},
+                {"id": 2, "transcript": "안 가요", "confidence": .95, "audible": True, "reason": "Clear"},
+            ]}), "mock", None
+
+        def scheduler_for_run(load_projects, models, diagnostics):
+            self.assertEqual(models, {"ocr": (), "correction": ["mock"], "verification": ["mock"]})
+            return scheduler
+
+        scheduler = MockScheduler({"ocr": (), "correction": ["mock"], "verification": ["mock"]}, respond)
+        n.discover_free_models = lambda: ["mock"]
+        n.GeminiScheduler = scheduler_for_run
+        exec(cells["cell-17"], n.__dict__)
+        self.assertEqual([stage for stage, _, _ in scheduler.calls], ["correction", "verification"])
+        corrected_path = results / "episode.corrected.srt"
+        corrected = list(srt.parse(corrected_path.read_text(encoding="utf-8")))
+        self.assertEqual([(cue.index, cue.start, cue.end) for cue in corrected],
+                         [(cue.index, cue.start, cue.end) for cue in n.stt_cues])
+        self.assertEqual([cue.content for cue in corrected], ["세 명 왔어요", "안 가요"])
+        with (results / "review.csv").open(encoding="utf-8-sig", newline="") as report:
+            self.assertEqual({row["cue"]: row["verification"] for row in csv.DictReader(report)},
+                             {"7": "confirmed", "12": "inconclusive"})
+        self.assertFalse((results / "captions.srt").exists())
+        self.assertFalse((results / "caption_reference.json").exists())
+        self.assertFalse((results / "ocr_failed_chunks.json").exists())
+        self.assertEqual(prior_caption.read_text(encoding="utf-8"), "prior video caption")
+
+        offline_source.rename(media)
+        n.run_command, n.render_audio = original_run_command, original_render_audio
+        n.PROCESSING_STAGE = "all"
+        exec(cells["setup"], n.__dict__)
+        exec(cells["cell-17"], n.__dict__)
+        self.assertEqual(len(scheduler.calls), 2)
+        diagnostics = json.loads((results / "diagnostics.json").read_text(encoding="utf-8"))
+        self.assertEqual(diagnostics["counts"]["assets.audio.hit"], 1)
+        self.assertEqual(diagnostics["counts"]["assets.video.count"], 0)
+        self.assertEqual(diagnostics["counts"]["ocr.skipped"], 1)
+
+        n.PROCESSING_STAGE, n.TRANSLATE_SRT = "translate", "both"
+        exec(cells["setup"], n.__dict__)
+        exec(cells["translation"], n.__dict__)
+        self.assertEqual(n.existing_srt_outputs(), {"corrected": corrected_path})
+
 
 if __name__ == "__main__":
     unittest.main()
