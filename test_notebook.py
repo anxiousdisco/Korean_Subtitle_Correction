@@ -1,5 +1,5 @@
-
 """Offline tests for the actual Colab notebook cells."""
+import csv
 import json
 import shutil
 import subprocess
@@ -44,10 +44,10 @@ def clip_fixture(number, first, last):
             "file": f"clip_{number}.mp4", "fingerprint": ["full", 1, str(number)]}
 
 
-
 def correction_row(item, text, kind="number", action="replace"):
     return {"id": item, "action": action, "text": text, "correction_type": kind,
-            "confidence": .95, "reason": "Clearly audible", "audio_support": "clear", "ocr_ids": []}
+            "original_english": "", "proposed_english": "", "confidence": .95,
+            "reason": "Clearly audible", "audio_support": "clear", "ocr_ids": []}
 
 
 class MockScheduler:
@@ -56,7 +56,7 @@ class MockScheduler:
         self.responder = responder
         self.calls = []
 
-    def request(self, stage, number, media, prompt, schema, estimate, used, deadline, avoid_model):
+    def request(self, stage, media, prompt, schema, estimate, used, deadline, avoid_model, *, work, response_timeout):
         self.calls.append((stage, prompt, media))
         return self.responder(stage, prompt, media)
 
@@ -69,7 +69,6 @@ class NotebookTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.n.GEMINI_BACKOFF_SECONDS = 0
         self.n.GEMINI_RETRIES = 2
-        self.n.GEMINI_BATCH_TIMEOUT_SECONDS = 3
         self.n.GEMINI_GLOBAL_WORKERS = 2
         self.n.STT_VERIFICATION_PASSES = 1
         self.stats = self.n.Diagnostics()
@@ -77,21 +76,28 @@ class NotebookTests(unittest.TestCase):
 
     def test_clip_windows_and_observation_validation(self):
         n = self.n
-        self.assertEqual(list(n.caption_windows(10, 125)), [(10, 70), (62, 122), (114, 125)])
-        clip = clip_fixture(2, 62, 122)
+        self.assertEqual(list(n.caption_windows(10, 400)), [(10, 190), (182, 362), (354, 400)])
+        self.assertEqual(list(n.caption_windows(10, 125)), [(10, 125)])
+        clip = clip_fixture(2, 62, 242)
         first = ocr_row("00:01:02.000", "00:01:02.250", "안녕!\n반가워요.")
-        rows, issues, complete = n.check_clip_response({"coverage": "complete", "captions": [
-            first, first, ocr_row("1:02.00", "00:01:02.500"),
-            ocr_row("00:01:04.000", "00:01:03.000"),
-            ocr_row("00:01:01.000", "00:01:03.000"),
-            ocr_row("00:01:05.000", "00:01:05.000", ""),
-            ocr_row("00:01:06.000", "00:01:06.000", "[?]", partial=True),
+        invalid = ocr_row("00:01:05.000", "00:01:05.000", "")
+        partial = ocr_row("00:01:06.000", "00:01:06.000", "[?]", partial=True)
+        rows, issues, quality = n.check_clip_response({"coverage": "complete", "captions": [
+            first, first, invalid, partial,
         ]}, clip)
-        self.assertFalse(complete)
-        self.assertEqual({*issues}, {"duplicate_observation", "invalid_fields_or_clock",
-                                     "invalid_clip_timing", "invalid_caption_text", "uncertain_caption"})
+        self.assertEqual(issues, [])
+        self.assertEqual(quality, {"duplicate_observations_removed": 1,
+                                   "invalid_caption_text_rows_dropped": 1, "partial_observations": 1})
         self.assertEqual([row["text"] for row in rows], ["안녕!\n반가워요.", "[?]"])
         self.assertEqual(rows[1]["end"], 66.25)
+        self.assertTrue(rows[1]["partial"])
+        bad_timing = [ocr_row("1:02.00", "00:01:02.500"),
+                      ocr_row("00:01:04.000", "00:01:03.000"),
+                      ocr_row("00:01:01.000", "00:01:03.000")]
+        self.assertEqual(n.check_clip_response({"coverage": "complete", "captions": [first, *bad_timing]}, clip)[1],
+                         ["invalid_clip_timing", "invalid_fields_or_clock"])
+        self.assertEqual(n.check_clip_response({"coverage": "complete", "captions": [invalid, partial]}, clip)[1],
+                         ["invalid_caption_text"])
         self.assertEqual(n.check_clip_response({"coverage": "complete", "captions": []}, clip)[1],
                          ["inconsistent_coverage"])
 
@@ -112,30 +118,36 @@ class NotebookTests(unittest.TestCase):
         self.assertEqual(len({row["id"] for row in merged}), 3)
 
     def test_retry_suspicious_clips_and_resume_validated_clips(self):
+        n = self.n
+        n.stt_cues = [srt.Subtitle(1, n.timedelta(seconds=75), n.timedelta(seconds=76), "대화")]
         good = {"coverage": "complete", "captions": [ocr_row("00:00:01.000", "00:00:02.000")]}
         blank = {"coverage": "no_captions", "captions": []}
-        answers = {1: [good], 2: [blank, blank], 3: [None, None, None]}
+        answers = {1: [good], 2: [blank, blank], 3: [None, None, None], 4: [blank]}
         scheduler = MockScheduler({"ocr": ["first", "second"]}, lambda *_: None)
 
-        def respond(stage, number, media, prompt, schema, estimate, used, deadline, avoid):
+        def respond(stage, media, prompt, schema, estimate, used, deadline, avoid_model, *, work, response_timeout):
+            self.assertEqual(stage, "ocr")
             self.assertTrue(callable(media))
+            number = int(work.partition(",")[0].split()[1])
             value = answers[number].pop(0)
-            scheduler.calls.append((number, avoid))
-            return (json.dumps(value), "second" if avoid else "first", None) if value else (None, "first", "timeout")
+            scheduler.calls.append((number, avoid_model))
+            model = "second" if avoid_model == "first" else "first"
+            return (json.dumps(value), model, None) if value else (None, model, "response_timeout")
 
         scheduler.request = respond
-        clips = [clip_fixture(i, (i-1)*52, (i-1)*52+60) for i in range(1, 4)]
-        rows, issues, _ = self.n.recognize_captions(clips, scheduler, self.cache)
+        clips = [clip_fixture(i, (i - 1) * 52, (i - 1) * 52 + 60) for i in range(1, 5)]
+        rows, issues, details = n.recognize_captions(clips, scheduler, self.cache)
         self.assertEqual([row["text"] for row in rows], ["자막"])
         self.assertEqual([row["id"] for row in issues], [3])
-        self.assertIn((2, "first"), scheduler.calls)
+        self.assertEqual([call for call in scheduler.calls if call[0] == 2], [(2, None), (2, "first")])
+        self.assertEqual([call for call in scheduler.calls if call[0] == 4], [(4, None)])
+        self.assertEqual(details[1]["attempts"][0]["issues"], ["empty_response_with_stt_overlap"])
         scheduler.calls.clear()
         answers[3] = [{"coverage": "complete", "captions": [ocr_row("00:01:46.000", "00:01:47.000")]}]
-        rows, issues, _ = self.n.recognize_captions(clips, scheduler, self.cache)
+        rows, issues, _ = n.recognize_captions(clips, scheduler, self.cache)
         self.assertEqual(len(rows), 2)
         self.assertEqual(issues, [])
         self.assertEqual(scheduler.calls, [(3, None)])
-
 
     def test_validation_schema_and_invalid_ids(self):
         n = self.n
@@ -152,7 +164,8 @@ class NotebookTests(unittest.TestCase):
         for issue in ("malformed_json", "empty_response", "missing_id", "unknown_id", "duplicate_id", "invalid_fields"):
             self.assertGreater(self.stats.counts[f"correction.{issue}"], 0)
         invalid = correction_row(1, "세 명") | {"ocr_ids": ["editorial"]}
-        self.assertFalse(n.valid_correction(n.CorrectionRow.model_validate(invalid), {"references": {}}))
+        self.assertEqual(n.correction_validation_errors(n.CorrectionRow.model_validate(invalid), {"references": {}}),
+                         [("ocr_ids", "IDs must be supplied for this cue")])
         invalid["action"] = "add"
         with self.assertRaises(n.ValidationError):
             n.CorrectionRow.model_validate(invalid)
@@ -160,22 +173,32 @@ class NotebookTests(unittest.TestCase):
     def test_partial_batch_interruption_and_resume(self):
         n = self.n
         n.GEMINI_RETRIES = 0
+        jobs = {item: {"references": {}} for item in (1, 2, 3)}
 
         def run(scheduler):
-            return n.run_batches("correction", "decisions", n.CorrectionRow, {1: {}, 2: {}}, scheduler, self.cache,
-                                 lambda subset: ([], ",".join(map(str, subset)), 10), lambda row, job: True,
-                                 lambda row, job: True, 5)
+            return n.run_batches(
+                "correction", "decisions", n.CorrectionRow, jobs, scheduler, self.cache,
+                lambda subset: ([], json.dumps(list(subset)), 10, 0, 10, 10),
+                n.correction_validation_errors, lambda row, job: row.action != "review", 5,
+            )
 
-        first = MockScheduler({"correction": ["mock"]}, lambda *_:
-                              (json.dumps({"decisions": [correction_row(1, "세 명")]}), "mock", None))
-        self.assertEqual(list(run(first)), [1])
+        first = MockScheduler({"correction": ["mock"]}, lambda *_: (json.dumps({"decisions": [
+            correction_row(1, "세 명"), correction_row(2, "", "uncertain", action="review"),
+        ]}), "mock", None))
+        self.assertEqual(list(run(first)), [1, 2])
         self.assertEqual(self.stats.counts["correction.missing_id"], 1)
-        after_restart = MockScheduler({"correction": ["mock"]}, lambda stage, prompt, media:
-                                      (json.dumps({"decisions": [correction_row(int(prompt), "세 명")]}), "mock", None))
+        after_restart = MockScheduler({"correction": ["mock"]}, lambda stage, prompt, media: (
+            json.dumps({"decisions": [correction_row(item, "세 명") for item in json.loads(prompt)]}), "mock", None,
+        ))
         self.cache = n.ResultCache(self.cache.directory, self.cache.context, self.stats)
-        self.assertEqual(list(run(after_restart)), [1, 2])
-        self.assertEqual([call[1] for call in after_restart.calls], ["2"])
-        self.assertEqual(self.stats.counts["cache.correction.hit"], 1)
+        resumed = run(after_restart)
+        self.assertEqual(list(resumed), [1, 2, 3])
+        self.assertEqual(resumed[2][0].action, "review")
+        self.assertEqual([json.loads(call[1]) for call in after_restart.calls], [[3]])
+        self.assertEqual(self.stats.counts["cache.correction.hit"], 2)
+        after_restart.calls.clear()
+        self.assertEqual(list(run(after_restart)), [1, 2, 3])
+        self.assertEqual(after_restart.calls, [])
 
     def test_concurrent_atomic_cache_and_integrity(self):
         key = self.cache.key("ocr", ["same"])
@@ -203,17 +226,19 @@ class NotebookTests(unittest.TestCase):
         scheduler = n.GeminiScheduler(lambda: [project], {"ocr": ["first", "second"]}, self.stats)
         schema = n.structured_schema("captions", n.OCRRow)
         used = set()
-        self.assertEqual(scheduler.request("ocr", 1, [], "x", schema, 10, used,
-                                           time.monotonic()+1, None)[2], "http_429")
-        self.assertEqual(scheduler.request("ocr", 1, [], "x", schema, 10, used,
-                                           time.monotonic()+1, None)[:2], ("{}", "second"))
-        self.assertEqual(scheduler.request("ocr", 2, [], "x", schema, 10, set(),
-                                           time.monotonic()+1, None)[2], "no_available_project_or_model")
+        self.assertEqual(scheduler.request("ocr", [], "x", schema, 10, used,
+                                           time.monotonic() + 1, None, work="clip 1")[2], "http_429")
+        self.assertEqual(scheduler.request("ocr", [], "x", schema, 10, used,
+                                           time.monotonic() + 1, None, work="clip 1")[:2], ("{}", "second"))
+        self.assertEqual(scheduler.request("ocr", [], "x", schema, 10, set(),
+                                           time.monotonic() + 1, None, work="clip 2")[2],
+                         "no_available_project_or_model")
         self.assertEqual(requests, ["first", "second"])
         self.assertEqual(self.stats.calls["test"]["first"]["http_429"], 1)
 
     def test_installed_sdk_serializes_clocked_video_and_cleans_up(self):
         n = self.n
+        n.stt_cues = []
         file_uri = "https://generativelanguage.googleapis.com/v1beta/files/mock"
         payload = json.dumps({"coverage": "complete", "captions": [
             ocr_row("00:00:00.000", "00:00:00.250")]})
@@ -257,50 +282,69 @@ class NotebookTests(unittest.TestCase):
     def test_stt_independent_verification_and_timestamp_preservation(self):
         n = self.n
         n.media_duration = 8
+        n.STT_VERIFICATION_RETRIES = 0
         n.stt_path = self.root / "source.srt"
         n.stt_cues = list(srt.parse("11\n00:00:00,121 --> 00:00:01,555\n두 명 왔어요\n\n"
-                                   "4\n00:00:02,145 --> 00:00:03,742\n안 가요\n\n"))
+                                   "4\n00:00:02,145 --> 00:00:03,742\n안 가요\n\n"
+                                   "12\n00:00:04,100 --> 00:00:05,100\n두 개예요\n"))
         path = self.root / "test.flac"
-        path.write_bytes(b"mock audio")
+        n.sf.write(path, [0.0] * (16_000 * 6), 16_000)
         audio = {0: {"path": path, "start": 0, "end": 6, "fingerprint": n.asset_fingerprint(path)}}
+        transcripts = {
+            1: {"id": 1, "transcript": "세 명 왔어요", "confidence": .94, "audible": True, "reason": "Clear"},
+            2: {"id": 2, "transcript": "안 가요", "confidence": .95, "audible": True, "reason": "Clear"},
+        }
 
         def respond(stage, prompt, media):
+            self.assertEqual(media[0]["mime_type"], "audio/flac")
             if stage == "correction":
                 return json.dumps({"decisions": [correction_row(1, "세 명 왔어요"),
-                                                 correction_row(2, "가요", "negation")]}), "mock", None
-            self.assertNotIn("세 명 왔어요", prompt)
-            self.assertNotIn("안 가요", prompt)
-            rows = [{"id": 1, "transcript": "세 명 왔어요", "confidence": .94, "audible": True, "reason": "Clear"},
-                    {"id": 2, "transcript": "안 가요", "confidence": .95, "audible": True, "reason": "Clear"}]
+                                                 correction_row(2, "가요", "negation"),
+                                                 correction_row(3, "세 개예요")]}), "mock", None
+            payload = json.loads(prompt.rsplit("\n", 1)[1])
+            self.assertEqual(set(payload), {"cues"})
+            for cue in payload["cues"]:
+                self.assertEqual(set(cue), {"id", "audio_start", "audio_end"})
+            rows = [transcripts[cue["id"]] for cue in payload["cues"] if cue["id"] in transcripts]
             return json.dumps({"transcripts": rows}), "mock2", None
 
         scheduler = MockScheduler({"correction": ["mock"], "verification": ["mock2"]}, respond)
         decisions = n.correct_cues(0, 8, [], scheduler, self.cache, audio)
-        self.assertEqual([row["action"] for row in decisions.values()], ["replace", "review"])
-        self.assertEqual(decisions[0]["verification"], "confirmed")
-        self.assertEqual(decisions[1]["verification"], "inconclusive")
-        path = n.export_srt_and_review(self.root, decisions, True)
+        self.assertEqual([row["action"] for row in decisions.values()], ["replace", "review", "review"])
+        self.assertEqual([row["verification"] for row in decisions.values()],
+                         ["confirmed", "inconclusive", "unresponded"])
+        path = n.export_srt_and_review(self.root, decisions)
         output = list(srt.parse(path.read_text(encoding="utf-8")))
         self.assertEqual([(cue.index, cue.start, cue.end) for cue in output],
                          [(cue.index, cue.start, cue.end) for cue in n.stt_cues])
-        self.assertEqual([cue.content for cue in output], ["세 명 왔어요", "안 가요"])
+        self.assertEqual([cue.content for cue in output], ["세 명 왔어요", "안 가요", "두 개예요"])
+        with (self.root / "review.csv").open(encoding="utf-8-sig", newline="") as report:
+            self.assertEqual({row["cue"]: row["status"] for row in csv.DictReader(report)},
+                             {"11": "validated", "4": "review_required", "12": "unresponded"})
+
+        transcripts[3] = transcripts[1] | {"id": 3, "transcript": "세 개예요"}
+        scheduler.calls.clear()
+        decisions = n.correct_cues(0, 8, [], scheduler, self.cache, audio)
+        self.assertEqual([row["verification"] for row in decisions.values()],
+                         ["confirmed", "inconclusive", "confirmed"])
+        self.assertEqual([(stage, [cue["id"] for cue in json.loads(prompt.rsplit("\n", 1)[1])["cues"]])
+                          for stage, prompt, _ in scheduler.calls], [("verification", [3])])
         self.assertEqual(n.assess_risk("안녕하세요", "안녕 하세요!", "formatting")[0], "low")
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "Requires FFmpeg and ffprobe")
-    def test_60_second_pilot_uses_prepared_video_audio_and_cache(self):
+    def test_full_episode_uses_prepared_video_audio_and_cache(self):
         n = self.n
         output = self.root / "episode.mkv"
         subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=navy:s=320x180:r=12",
-                        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000", "-t", "62",
+                        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000", "-t", "12",
                         "-c:v", "libx264", "-threads", "2", "-c:a", "flac", str(output)], check=True)
         n.PROJECT_DIR = self.root
         n.VIDEO_FILE = output.name
         n.STT_FILE = "episode.srt"
         (self.root / n.STT_FILE).write_text("7\n00:00:02,010 --> 00:00:03,700\n안녕하세요\n\n", encoding="utf-8")
         n.USE_GPU_FOR_VIDEO = False
-        n.GEMINI_FREE_TIER_ONLY = False
-        setup = next(cell for cell in self.notebook.cells if "setup" in cell.metadata.get("tags", []))
-        pilot = self.notebook.cells[15]
+        cells = {cell.id: cell.source for cell in self.notebook.cells}
+
         def unexpected(*args, **kwargs):
             self.fail("Unexpected API or preprocessing during this stage")
 
@@ -308,19 +352,18 @@ class NotebookTests(unittest.TestCase):
         n.load_gemini_projects = unexpected
         n.discover_free_models = unexpected
         n.PROCESSING_STAGE = "render"
-        n.PILOT_START_SECONDS = 1
-        exec(setup.source, n.__dict__)
-        exec(pilot.source, n.__dict__)
-        out = n.episode_dir / "pilot_1000_61000ms"
+        exec(cells["setup"], n.__dict__)
+        exec(cells["cell-17"], n.__dict__)
+        out = n.episode_dir / "full_episode"
         manifest = n.read_checked(out / "prepared_assets.json")
         self.assertEqual(len(manifest["files"]), 2)
         self.assertFalse(list(n.episode_dir.rglob("*.jpg")))
         clip = next(n.cache_dir.rglob("*.mp4"))
-        probe = json.loads(n.run_command(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(clip)]))
+        probe = json.loads(n.run_command(["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", str(clip)]))
         self.assertEqual(len(probe["streams"]), 1)
         self.assertEqual(probe["streams"][0]["avg_frame_rate"], "4/1")
-        self.assertEqual(probe["streams"][0]["nb_frames"], "240")
-        render_report = json.loads((out / "diagnostics.json").read_text())
+        self.assertEqual(probe["streams"][0]["nb_frames"], "48")
+        render_report = json.loads((out / "diagnostics.json").read_text(encoding="utf-8"))
         self.assertEqual(render_report["api"], {})
         self.assertEqual(render_report["counts"]["assets.video.bytes"], clip.stat().st_size)
         self.assertEqual(render_report["counts"]["assets.audio.bytes"], next(n.cache_dir.rglob("*.flac")).stat().st_size)
@@ -328,45 +371,47 @@ class NotebookTests(unittest.TestCase):
         output.rename(self.root / "offline.mkv")
         n.run_command = n.render_video = n.render_audio = unexpected
         n.PROCESSING_STAGE = "gemini"
-        exec(setup.source, n.__dict__)
+        exec(cells["setup"], n.__dict__)
+
         def respond(stage, prompt, media):
             if stage == "ocr":
-                self.assertIn("00:00:01.000 to 00:01:01.000", prompt)
+                self.assertIn("00:00:00.000 to 00:00:12.000", prompt)
                 self.assertTrue(callable(media))
                 return json.dumps({"coverage": "complete", "captions": [
-                    ocr_row("00:00:02.000", "00:00:03.750", "안녕하세요!")]}), n.OCR_MODEL, None
+                    ocr_row("00:00:02.000", "00:00:03.750", "안녕하세요!")]}), "mock", None
             self.assertEqual(media[0]["mime_type"], "audio/flac")
-            return json.dumps({"decisions": [correction_row(1, "", "none", action="keep")]}), n.CORRECTION_MODEL, None
+            return json.dumps({"decisions": [correction_row(1, "", "none", action="keep")]}), "mock", None
 
-        scheduler = MockScheduler(
-            {"ocr": [n.OCR_MODEL], "correction": [n.CORRECTION_MODEL], "verification": [n.CORRECTION_MODEL]}, respond)
+        scheduler = MockScheduler({"ocr": ["mock"], "correction": ["mock"], "verification": ["mock"]}, respond)
         n.GeminiScheduler = lambda *_: scheduler
-        n.PROCESSING_STAGE = "gemini"
-        exec(pilot.source, n.__dict__)
+        n.discover_free_models = lambda: ["mock"]
+        exec(cells["cell-17"], n.__dict__)
         self.assertEqual([call[0] for call in scheduler.calls], ["ocr", "correction"])
-        self.assertEqual((out / "episode.pilot.srt").read_text(encoding="utf-8").splitlines()[0], "7")
+        corrected = list(srt.parse((out / "episode.corrected.srt").read_text(encoding="utf-8")))
+        self.assertEqual([(cue.index, cue.start.total_seconds(), cue.end.total_seconds()) for cue in corrected],
+                         [(7, 2.01, 3.7)])
         cues = list(srt.parse((out / "captions.srt").read_text(encoding="utf-8")))
         self.assertEqual((cues[0].start.total_seconds(), cues[0].end.total_seconds()), (2, 4))
-        exec(pilot.source, n.__dict__)
+        exec(cells["cell-17"], n.__dict__)
         self.assertEqual(len(scheduler.calls), 2)
-        report = json.loads((out / "diagnostics.json").read_text())
+        report = json.loads((out / "diagnostics.json").read_text(encoding="utf-8"))
         self.assertEqual(report["cache_hit_rate"], 1.0)
         self.assertEqual(report["unresolved_ocr"], [])
+        self.assertEqual(report["unresponded_stt"], {"correction": [], "verification": []})
 
         n.CACHE_BYPASS = ("ocr",)
         scheduler.calls.clear()
-        scheduler.responder = lambda *_: ("{}", n.OCR_MODEL, None)
+        scheduler.responder = lambda *_: ("{}", "mock", None)
         with self.assertRaisesRegex(RuntimeError, "OCR coverage"):
-            exec(pilot.source, n.__dict__)
+            exec(cells["cell-17"], n.__dict__)
         self.assertEqual([call[0] for call in scheduler.calls], ["ocr"] * (n.GEMINI_RETRIES + 1))
-        report = json.loads((out / "diagnostics.json").read_text())
+        report = json.loads((out / "diagnostics.json").read_text(encoding="utf-8"))
         self.assertEqual(report["stt_status"], "blocked_pending_ocr")
 
         clip.write_bytes(b"corrupt")
         n.GeminiScheduler = unexpected
         with self.assertRaisesRegex(RuntimeError, "missing or corrupt"):
-            exec(pilot.source, n.__dict__)
-
+            exec(cells["cell-17"], n.__dict__)
 
 
 if __name__ == "__main__":
